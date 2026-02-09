@@ -1,4 +1,4 @@
-const candidatesDB = [];
+export const candidatesDB = [];
 
 const validateCandidate = (candidate) => {
   const errors = [];
