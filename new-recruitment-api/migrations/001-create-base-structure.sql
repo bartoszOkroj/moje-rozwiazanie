@@ -17,15 +17,16 @@ CREATE TABLE JobOffer (
 );
 
 CREATE TABLE Candidate (
-   id INTEGER PRIMARY KEY AUTOINCREMENT,
-   firstName TEXT NOT NULL,
-   lastName TEXT NOT NULL,
-   email TEXT UNIQUE NOT NULL,
-   phone TEXT NOT NULL,
-   agreementDate DATE NOT NULL,
-   yearsOfExperience INTEGER NOT NULL,
-   extraNotes TEXT NOT NULL,
-   status TEXT NOT NULL CHECK(status IN ('new', 'inProgress', 'accepted', 'rejected'))
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    firstName TEXT NOT NULL,
+    lastName TEXT NOT NULL,
+    email TEXT UNIQUE NOT NULL,
+    phone TEXT NOT NULL,
+    agreementDate DATE NOT NULL,
+    yearsOfExperience INTEGER NOT NULL,
+    extraNotes TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('new', 'inProgress', 'accepted', 'rejected')),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE CandidateJobOffer (

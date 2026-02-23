@@ -1,24 +1,30 @@
 import { Request, Response, Router } from "express";
+import { CandidatesService, JobOfferNotFoundError } from "./candidates.service";
+import { CandidatesRepository } from "./candidates.repository";
+import { LegacyApiClient } from "./legacy-api.client";
 import { Database } from "sqlite";
-import { CreateCandidateRequest, Candidate } from "./types";
 import { validateCreateCandidate } from "./validation";
-import { MatchingService } from "./matching.service";
 
 export class CandidatesController {
     readonly router = Router();
-    private matchingService: MatchingService;
+    private candidatesService: CandidatesService;
+    private candidatesRepository: CandidatesRepository;
 
-    constructor(private db: Database) {
-        this.matchingService = new MatchingService(db);
+    constructor(db: Database) {
+        const apiKey = process.env.LEGACY_API_KEY || '';
+
+        this.candidatesRepository = new CandidatesRepository(db);
+        const legacyApiClient = new LegacyApiClient(apiKey);
+        this.candidatesService = new CandidatesService(db, this.candidatesRepository, legacyApiClient);
+
         this.router.get('/candidates', this.getAll.bind(this));
         this.router.post('/candidates', this.create.bind(this));
-        this.router.get('/candidates/:id/assigned-offer', this.getAssignedOffer.bind(this));
-        this.router.get('/job-offers/:id/candidates', this.getCandidatesByOffer.bind(this));
+        this.router.get('/job-offers/:id/candidates', this.getByJobOffer.bind(this));
     }
 
     async getAll(req: Request, res: Response) {
         try {
-            const candidates = await this.db.all<Candidate[]>('SELECT * FROM Candidate');
+            const candidates = await this.candidatesRepository.findAll();
             res.json(candidates);
         } catch (error) {
             res.status(500).json({ error: 'Internal server error' });
@@ -27,102 +33,41 @@ export class CandidatesController {
 
     async create(req: Request, res: Response) {
         const validationErrors = validateCreateCandidate(req.body);
-
         if (validationErrors.length > 0) {
             return res.status(400).json({ errors: validationErrors });
         }
 
-        const candidateData: CreateCandidateRequest = req.body;
-
         try {
-            for (const jobOfferId of candidateData.jobOfferIds) {
-                const jobOffer = await this.db.get(
-                    'SELECT id FROM JobOffer WHERE id = ?',
-                    jobOfferId
-                );
-                if (!jobOffer) {
-                    return res.status(400).json({ error: `Job offer with ID ${jobOfferId} not found` });
-                }
-            }
-
-            const result = await this.db.run(
-                'INSERT INTO Candidate (firstName, lastName, email, phone, agreementDate, yearsOfExperience, extraNotes, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                candidateData.firstName,
-                candidateData.lastName,
-                candidateData.email,
-                candidateData.phone,
-                candidateData.agreementDate,
-                candidateData.yearsOfExperience,
-                candidateData.extraNotes,
-                'new'
-            );
-
-            for (const jobOfferId of candidateData.jobOfferIds) {
-                await this.db.run(
-                    'INSERT INTO CandidateJobOffer (candidateId, jobOfferId) VALUES (?, ?)',
-                    result.lastID,
-                    jobOfferId
-                );
-            }
-
-            const candidate = await this.db.get<Candidate>(
-                'SELECT * FROM Candidate WHERE id = ?',
-                result.lastID
-            );
-
-            try {
-                await fetch('http://localhost:4040/candidates', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-api-key': '0194ec39-4437-7c7f-b720-7cd7b2c8d7f4'
-                    },
-                    body: JSON.stringify({
-                        firstName: candidateData.firstName,
-                        lastName: candidateData.lastName,
-                        email: candidateData.email
-                    })
-                });
-            } catch (error) {
-                console.error('Failed to sync candidate to legacy API:', error);
-            }
-
+            const candidate = await this.candidatesService.createCandidate(req.body);
             res.status(201).json(candidate);
         } catch (error: any) {
-            if (error.message.includes('UNIQUE constraint failed')) {
+            if (error instanceof JobOfferNotFoundError) {
+                return res.status(400).json({ error: error.message });
+            }
+
+            if (error.message?.includes('UNIQUE constraint failed')) {
                 return res.status(409).json({ error: 'Email already exists' });
             }
+
+            if (error.message?.includes('Legacy API error')) {
+                if (error.message.includes('400')) {
+                    return res.status(400).json({ error: 'Validation failed for legacy system.' });
+                }
+                else if (error.message.includes('403')) {
+                    return res.status(403).json({ error: 'Forbidden: Invalid API Key for legacy system' });
+                }
+                else if(error.message.includes('409')) {
+                    return res.status(409).json({ error: 'Email already exists in legacy system.' });
+                }
+                else if(error.message.includes('504')) {
+                    return res.status(504).json({ error: 'Service unavailable for legacy system.' });
+                }
+            }
             res.status(500).json({ error: 'Internal server error' });
         }
     }
 
-    async getAssignedOffer(req: Request, res: Response) {
-        const candidateId = parseInt(req.params.id, 10);
-
-        if (isNaN(candidateId)) {
-            return res.status(400).json({ error: 'Invalid candidate ID' });
-        }
-
-        try {
-            const candidate = await this.db.get('SELECT id FROM Candidate WHERE id = ?', candidateId);
-
-            if (!candidate) {
-                return res.status(404).json({ error: 'Candidate not found' });
-            }
-
-            const assignedOffer = await this.matchingService.getAssignedOffer(candidateId);
-
-            if (!assignedOffer) {
-                return res.status(404).json({ error: 'No job offer assigned to this candidate' });
-            }
-
-            res.json(assignedOffer);
-        } catch (error) {
-            res.status(500).json({ error: 'Internal server error' });
-        }
-    }
-
-    async getCandidatesByOffer(req: Request, res: Response) {
+    async getByJobOffer(req: Request, res: Response) {
         const jobOfferId = parseInt(req.params.id, 10);
         const offset = parseInt(req.query.offset as string) || 0;
         const limit = parseInt(req.query.limit as string) || 50;
@@ -136,34 +81,20 @@ export class CandidatesController {
         }
 
         try {
-            const jobOffer = await this.db.get('SELECT id FROM JobOffer WHERE id = ?', jobOfferId);
-
-            if (!jobOffer) {
+            const exists = await this.candidatesRepository.jobOfferExists(jobOfferId);
+            if (!exists) {
                 return res.status(404).json({ error: 'Job offer not found' });
             }
 
-            const candidates = await this.db.all<Candidate[]>(
-                `SELECT c.* FROM Candidate c
-                INNER JOIN CandidateJobOffer cjo ON c.id = cjo.candidateId
-                WHERE cjo.jobOfferId = ?
-                ORDER BY c.id
-                LIMIT ? OFFSET ?`,
-                jobOfferId,
-                limit,
-                offset
-            );
-
-            const totalCount = await this.db.get<{ count: number }>(
-                'SELECT COUNT(*) as count FROM CandidateJobOffer WHERE jobOfferId = ?',
-                jobOfferId
-            );
+            const candidates = await this.candidatesRepository.findByJobOfffer(jobOfferId, limit, offset);
+            const total = await this.candidatesRepository.countByJobOffer(jobOfferId);
 
             res.json({
                 candidates,
                 pagination: {
                     offset,
                     limit,
-                    total: totalCount?.count || 0
+                    total
                 }
             });
         } catch (error) {
